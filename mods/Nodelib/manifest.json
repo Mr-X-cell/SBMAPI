@@ -1,0 +1,6 @@
+{
+    "name": "NodeLib",
+    "version": "1.0.0",
+    "author": "Schoolboy",
+    "entry_point": "main.lua"
+}

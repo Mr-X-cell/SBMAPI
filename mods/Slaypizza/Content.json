@@ -1,0 +1,64 @@
+{
+  "parts": [
+    {
+      "name": "Pepperoni Pizza",
+      "sprite": "PlainPizza.png",
+      "part_type": "aring",
+      "unlocked": false,
+      "stats": { "accel": 0.0, "spin": 5.0, "balance": 4.0, "weight": 8.0 },
+      "physics": { "height_spacing": 8.0, "width_scale": 1.0, "perimeter_weight": 0.85 },
+      "ability": {
+        "name": " ",
+        "description": "A pizza for the mildly carnivorous."
+      }
+    },
+    {
+      "name": "Fish Pizza",
+      "sprite": "Seapizza.png",
+      "part_type": "aring",
+      "unlocked": false,
+      "stats": { "accel": 0.0, "spin": 5.0, "balance": 4.0, "weight": 8.0 },
+      "physics": { "height_spacing": 8.0, "width_scale": 1.0, "perimeter_weight": 0.85 },
+      "ability": {
+        "name": " ",
+        "description": "Smells so bad opponents tend to forfeit before the battle begins."
+      }
+    },
+    {
+      "name": "Veggie Pizza",
+      "sprite": "VeggiePizza.png",
+      "part_type": "aring",
+      "unlocked": false,
+      "stats": { "accel": 0.0, "spin": 5.0, "balance": 4.0, "weight": 8.0 },
+      "physics": { "height_spacing": 8.0, "width_scale": 1.0, "perimeter_weight": 0.85 },
+      "ability": {
+        "name": " ",
+        "description": "Packed with crunchy veggies for extra crust integrity and strength."
+      }
+    },
+    {
+      "name": "Stacked Pepperoni Pizza",
+      "sprite": "PlainPizza.png",
+      "part_type": "spintip",
+      "unlocked": false,
+      "stats": { "accel": 0.0, "spin": 5.0, "balance": 4.0, "weight": 8.0 },
+      "physics": { "height_spacing": 8.0, "width_scale": 1.0, "perimeter_weight": 0.85 },
+      "ability": {
+        "name": " ",
+        "description": "Two layers of pepperoni means twice the impact."
+      }
+    },
+    {
+      "name": "Stacked Veggie Pizza",
+      "sprite": "VeggiePizza.png",
+      "part_type": "wring",
+      "unlocked": false,
+      "stats": { "accel": 0.0, "spin": 5.0, "balance": 4.0, "weight": 8.0 },
+      "physics": { "height_spacing": 8.0, "width_scale": 1.0, "perimeter_weight": 0.85 },
+      "ability": {
+        "name": " ",
+        "description": "The stacked crust layers absorb hits like a deep dish absorbs sauce."
+      }
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+    "name": "Stadiumlib",
+    "author": "Schoolboy",
+    "version": "1.0.0",
+    "entry_point": "main.lua"
+}

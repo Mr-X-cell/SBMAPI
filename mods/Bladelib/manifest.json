@@ -1,0 +1,5 @@
+{
+  "name": "Bladelib",
+  "version": "1.0.0",
+  "entry_point": "main.lua"
+}
