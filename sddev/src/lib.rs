@@ -1,0 +1,512 @@
+use mlua::{Lua, StdLib, Table, Function, LuaSerdeExt, Value as LuaValue};
+use serde::{Serialize, Deserialize};
+use serde_json::Value as JsonValue;
+use std::sync::Mutex;
+use std::collections::HashMap;
+use std::fs;
+use std::ffi::{CString, CStr};
+use std::os::raw::c_char;
+use std::env;
+
+// --- Data Structures for GML Bridge ---
+#[derive(Serialize, Clone, Debug)]
+struct Override { 
+    target: String, 
+    key: String, 
+    val: JsonValue // Accepts numbers, strings, booleans
+}
+
+#[derive(Serialize, Clone, Debug)]
+struct NewPart { 
+    name: String, 
+    sprite_path: String, 
+    ability_name: String, 
+    ability_desc: String, 
+    on_hit_id: f64, 
+    each_step_id: f64, 
+    price: f64, 
+    accel: f64, 
+    top_spin: f64, 
+    balance: f64, 
+    weight: f64,
+    unlocked: bool // Controls initial ownership status (inventoryNum)
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct StadiumGimmick { sprite_name: String, sprite_path: String, ox: f64, oy: f64 }
+
+#[derive(Serialize, Clone, Debug)]
+struct InstanceMutation { 
+    instance_id: f64, 
+    var_name: String, 
+    op: String, 
+    value: JsonValue // Accepts numbers, strings, booleans
+}
+
+#[derive(Serialize, Clone, Debug)]
+struct AuraSpawn { x: f64, y: f64, target_id: f64, sprite: String, on_hit: f64, each_step: f64 }
+
+#[derive(Serialize, Clone, Debug)]
+struct SpawnCommand { object_type: String, x: f64, y: f64, sprite_name: String, scale: f64, angle: f64, weight: f64 }
+
+#[derive(Serialize, Clone, Debug)]
+struct NodeSpawnCommand { x: f64, y: f64, node_type: String }
+
+#[derive(Serialize, Clone, Debug)]
+struct DrawCommand { r#type: String, x1: f64, y1: f64, x2: f64, y2: f64, w: f64, color: u32, alpha: f64, blend: i32 }
+
+#[derive(Deserialize, Clone, Debug)]
+struct ModManifest { name: String, version: String, entry_point: String }
+
+// --- Non-Blocking Console Logging Helper ---
+fn mod_log(msg: &str) {
+    // Print to standard output without forcing a synchronous flush
+    // to prevent pipe deadlocks with the launcher.
+    println!("{}", msg);
+}
+
+// --- Safe CString Converter Helper ---
+fn safe_cstring_ptr(json_str: String, storage: &Mutex<CString>) -> *const c_char {
+    // Strip unexpected NUL bytes to prevent CString::new panics
+    let safe_str = json_str.replace('\0', "");
+    let c_str = CString::new(safe_str).unwrap_or_else(|_| CString::new("[]").unwrap());
+    let ptr = c_str.as_ptr();
+    if let Ok(mut guard) = storage.lock() {
+        *guard = c_str;
+    }
+    ptr
+}
+
+// --- Global Statics ---
+lazy_static::lazy_static! {
+    static ref OVERRIDES: Mutex<Vec<Override>> = Mutex::new(Vec::new());
+    static ref NEW_PARTS: Mutex<Vec<NewPart>> = Mutex::new(Vec::new());
+    static ref STADIUM_GIMMICKS: Mutex<Vec<StadiumGimmick>> = Mutex::new(Vec::new());
+    static ref MUTATION_QUEUE: Mutex<Vec<InstanceMutation>> = Mutex::new(Vec::new());
+    static ref DRAW_QUEUE: Mutex<Vec<DrawCommand>> = Mutex::new(Vec::new());
+    static ref AURA_QUEUE: Mutex<Vec<AuraSpawn>> = Mutex::new(Vec::new());
+    static ref SPAWN_QUEUE: Mutex<Vec<SpawnCommand>> = Mutex::new(Vec::new());
+    static ref NODE_SPAWN_QUEUE: Mutex<Vec<NodeSpawnCommand>> = Mutex::new(Vec::new());
+    
+    static ref GIMMICK_COUNTER: Mutex<i32> = Mutex::new(90);
+    static ref GIMMICK_REGISTRY: Mutex<HashMap<String, i32>> = Mutex::new(HashMap::new());
+    static ref REGISTERED_GIMMICKS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+    // CString Memory Pointers kept alive for GameMaker FFI Safety
+    static ref JSON_PTR_MUTATIONS: Mutex<CString> = Mutex::new(CString::new("").unwrap());
+    static ref JSON_PTR_OVERRIDES: Mutex<CString> = Mutex::new(CString::new("").unwrap());
+    static ref JSON_PTR_NEWPARTS: Mutex<CString> = Mutex::new(CString::new("").unwrap());
+    static ref JSON_PTR_STADIUMS: Mutex<CString> = Mutex::new(CString::new("").unwrap());
+    static ref JSON_PTR_AURAS: Mutex<CString> = Mutex::new(CString::new("").unwrap());
+    static ref JSON_PTR_SPAWNS: Mutex<CString> = Mutex::new(CString::new("").unwrap());
+    static ref JSON_PTR_NODE_SPAWNS: Mutex<CString> = Mutex::new(CString::new("").unwrap());
+    static ref JSON_PTR_DRAW: Mutex<CString> = Mutex::new(CString::new("").unwrap());
+
+    // Single Sandboxed LuaJIT State
+    static ref LUA: Mutex<Lua> = Mutex::new(create_sandboxed_lua_state());
+}
+
+fn create_sandboxed_lua_state() -> Lua {
+    let lua = Lua::new_with(
+        StdLib::MATH | StdLib::STRING | StdLib::TABLE,
+        mlua::LuaOptions::default()
+    ).expect("Failed to initialize LuaJIT state");
+
+    // Scope block ensures borrowing of 'lua' ends before returning it
+    {
+        let globals = lua.globals();
+
+        // 1. Logging
+        let log_fn = lua.create_function(|_, msg: String| {
+            mod_log(&format!("[Lua] {}", msg));
+            Ok(())
+        }).unwrap();
+        globals.set("log", log_fn).unwrap();
+
+        // 2. Event Registry (Native Lua Table)
+        let registry = lua.create_table().unwrap();
+        globals.set("EVENT_REGISTRY", registry).unwrap();
+
+        // 3. subscribe function in Lua
+        let subscribe_fn = lua.create_function(|lua, (event_name, func): (String, Function)| {
+            let registry: Table = lua.globals().get("EVENT_REGISTRY")?;
+            let key = event_name.as_str();
+            let list: Table = match registry.get::<_, Table>(key) {
+                Ok(t) => t,
+                Err(_) => {
+                    let t = lua.create_table()?;
+                    registry.set(key, &t)?;
+                    t
+                }
+            };
+            let len = list.len()?;
+            list.set(len + 1, func)?;
+            Ok(())
+        }).unwrap();
+        globals.set("subscribe", subscribe_fn).unwrap();
+
+        // 4. emit_event call in Lua
+        let emit_fn = lua.create_function(|lua, (event_name, json_data): (String, String)| {
+            let registry: Table = lua.globals().get("EVENT_REGISTRY")?;
+            if let Ok(list) = registry.get::<_, Table>(event_name.as_str()) {
+                let len = list.len()?;
+                for i in 1..=len {
+                    if let Ok(func) = list.get::<_, Function>(i) {
+                        if let Err(e) = func.call::<_, ()>(json_data.clone()) {
+                            mod_log(&format!("[Lua Error] in event '{}': {}", event_name, e));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }).unwrap();
+        globals.set("emit_event", emit_fn).unwrap();
+
+        // 5. parse_json helper
+        let parse_json_fn = lua.create_function(|lua, json_str: String| {
+            let v: JsonValue = serde_json::from_str(&json_str).unwrap_or(JsonValue::Null);
+            lua.to_value(&v)
+        }).unwrap();
+        globals.set("parse_json", parse_json_fn).unwrap();
+
+        // 6. Content Patcher Helpers
+        let get_mod_folders_fn = lua.create_function(|lua, ()| {
+            let list = lua.create_table()?;
+            let mut path = env::current_exe().unwrap_or_default();
+            path.pop(); path.push("mods");
+            if let Ok(entries) = fs::read_dir(path) {
+                let mut i = 1;
+                for entry in entries.flatten() {
+                    if entry.path().is_dir() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        list.set(i, name)?;
+                        i += 1;
+                    }
+                }
+            }
+            Ok(list)
+        }).unwrap();
+        globals.set("get_mod_folders", get_mod_folders_fn).unwrap();
+
+        let read_content_file_fn = lua.create_function(|_, folder: String| {
+            let mut path = env::current_exe().unwrap_or_default();
+            path.pop(); path.push("mods"); path.push(&folder);
+            
+            let content_p = path.join("content.json");
+            if content_p.exists() && content_p.is_file() {
+                return Ok(fs::read_to_string(content_p).unwrap_or_default());
+            }
+            
+            if let Ok(entries) = fs::read_dir(&path) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file() && p.extension().map_or(false, |ext| ext == "json") && p.file_name().unwrap_or_default() != "manifest.json" {
+                        return Ok(fs::read_to_string(p).unwrap_or_default());
+                    }
+                }
+            }
+            Ok(String::new())
+        }).unwrap();
+        globals.set("read_content_file", read_content_file_fn).unwrap();
+
+        // 7. modify_instance (Supports numbers, strings, booleans)
+        let modify_instance_fn = lua.create_function(|lua, (id, var_name, op, value): (f64, String, String, LuaValue)| {
+            if id > 0.0 {
+                let json_val: JsonValue = lua.from_value(value).unwrap_or(JsonValue::Null);
+                MUTATION_QUEUE.lock().unwrap().push(InstanceMutation { 
+                    instance_id: id, 
+                    var_name, 
+                    op, 
+                    value: json_val 
+                });
+            }
+            Ok(())
+        }).unwrap();
+        globals.set("modify_instance", modify_instance_fn).unwrap();
+
+        // 8. spawn_aura
+        let spawn_aura_fn = lua.create_function(|_, (x, y, target_id, on_hit): (f64, f64, f64, f64)| {
+            AURA_QUEUE.lock().unwrap().push(AuraSpawn { x, y, target_id, sprite: "sprAura_DamageAura".to_string(), on_hit, each_step: 0.0 });
+            Ok(())
+        }).unwrap();
+        globals.set("spawn_aura", spawn_aura_fn).unwrap();
+
+        // 9. spawn_object
+        let spawn_obj_fn = lua.create_function(|_, (object_type, x, y, sprite_name, scale, angle, weight): (String, f64, f64, String, f64, f64, f64)| {
+            SPAWN_QUEUE.lock().unwrap().push(SpawnCommand { object_type, x, y, sprite_name, scale, angle, weight });
+            Ok(())
+        }).unwrap();
+        globals.set("spawn_object", spawn_obj_fn).unwrap();
+
+        // 10. spawn_node
+        let spawn_node_fn = lua.create_function(|_, (x, y, node_type): (f64, f64, String)| {
+            NODE_SPAWN_QUEUE.lock().unwrap().push(NodeSpawnCommand { x, y, node_type });
+            Ok(())
+        }).unwrap();
+        globals.set("spawn_node", spawn_node_fn).unwrap();
+
+        // 11. draw_line
+        let draw_line_fn = lua.create_function(|_, (x1, y1, x2, y2, w, color, alpha, blend): (f64, f64, f64, f64, f64, i64, f64, i64)| {
+            DRAW_QUEUE.lock().unwrap().push(DrawCommand {
+                r#type: "line".to_string(), x1, y1, x2, y2, w, color: color as u32, alpha, blend: blend as i32
+            });
+            Ok(())
+        }).unwrap();
+        globals.set("draw_line", draw_line_fn).unwrap();
+
+        // 12. register_arena_gimmick
+        let register_gimmick_fn = lua.create_function(|_, name: String| {
+            let mut registry = GIMMICK_REGISTRY.lock().unwrap();
+            if let Some(&id) = registry.get(&name) { return Ok(id as f64); }
+            let mut counter = GIMMICK_COUNTER.lock().unwrap();
+            let assigned_id = *counter;
+            registry.insert(name, assigned_id);
+            *counter += 1;
+            REGISTERED_GIMMICKS.lock().unwrap().push(assigned_id);
+            Ok(assigned_id as f64)
+        }).unwrap();
+        globals.set("register_arena_gimmick", register_gimmick_fn).unwrap();
+
+        // 13. modify_global_struct (Supports numbers, strings, booleans)
+        let modify_global_fn = lua.create_function(|lua, (target, key, val): (String, String, LuaValue)| {
+            let json_val: JsonValue = lua.from_value(val).unwrap_or(JsonValue::Null);
+            OVERRIDES.lock().unwrap().push(Override { 
+                target, 
+                key, 
+                val: json_val 
+            });
+            Ok(())
+        }).unwrap();
+        globals.set("modify_global_struct", modify_global_fn).unwrap();
+
+        // 14. add_part (Supports optional 12th argument 'unlocked: Option<bool>')
+        let add_part_fn = lua.create_function(|_, (name, spr, abl_n, abl_d, on_h, each_s, price, acc, spin, bal, weight, unlocked): (String, String, String, String, f64, f64, f64, f64, f64, f64, f64, Option<bool>)| {
+            let is_unlocked = unlocked.unwrap_or(true); // Defaults to true if nil or omitted!
+            NEW_PARTS.lock().unwrap().push(NewPart {
+                name, 
+                sprite_path: spr, 
+                ability_name: abl_n, 
+                ability_desc: abl_d,
+                on_hit_id: on_h, 
+                each_step_id: each_s, 
+                price, 
+                accel: acc,
+                top_spin: spin, 
+                balance: bal, 
+                weight,
+                unlocked: is_unlocked
+            });
+            Ok(())
+        }).unwrap();
+        globals.set("add_part", add_part_fn).unwrap();
+
+        // 15. General Math Primitives
+        let math_hypot_fn = lua.create_function(|_, (x, y): (f64, f64)| Ok(x.hypot(y))).unwrap();
+        globals.set("math_hypot", math_hypot_fn).unwrap();
+
+        let math_atan2_fn = lua.create_function(|_, (y, x): (f64, f64)| Ok(y.atan2(x))).unwrap();
+        globals.set("math_atan2", math_atan2_fn).unwrap();
+
+        let math_cos_fn = lua.create_function(|_, rad: f64| Ok(rad.cos())).unwrap();
+        globals.set("math_cos", math_cos_fn).unwrap();
+
+        let math_sin_fn = lua.create_function(|_, rad: f64| Ok(rad.sin())).unwrap();
+        globals.set("math_sin", math_sin_fn).unwrap();
+
+        let math_vec_norm_fn = lua.create_function(|lua, (x, y): (f64, f64)| {
+            let len = x.hypot(y).max(0.0001);
+            let t = lua.create_table()?;
+            t.set("x", x / len)?;
+            t.set("y", y / len)?;
+            Ok(t)
+        }).unwrap();
+        globals.set("math_vec_normalize", math_vec_norm_fn).unwrap();
+    } // 'globals' borrow ends cleanly here!
+
+    lua
+}
+
+// ==========================================================
+// GAMEMAKER FFI EXPORTS
+// ==========================================================
+
+#[no_mangle]
+pub extern "C" fn bridge_log(msg: *const c_char) -> f64 {
+    if !msg.is_null() {
+        let c_str = unsafe { CStr::from_ptr(msg) };
+        if let Ok(text) = c_str.to_str() { mod_log(&format!("[GML] {}", text)); }
+    }
+    1.0
+}
+
+#[no_mangle]
+pub extern "C" fn init_mod_loader() -> f64 {
+    mod_log("[SBMAPI] Initializing LuaJIT Mod Loader...");
+
+    let mut path = env::current_exe().unwrap_or_default();
+    path.pop(); path.push("mods");
+
+    if !path.exists() {
+        mod_log("[Error] /mods folder missing.");
+        return 0.0;
+    }
+
+    let lua = LUA.lock().unwrap();
+
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let manifest_p = p.join("manifest.json");
+                if !manifest_p.exists() { continue; }
+                let content = fs::read_to_string(&manifest_p).unwrap_or_default();
+                let manifest: ModManifest = match serde_json::from_str(&content.trim_start_matches('\u{feff}')) {
+                    Ok(m) => m, Err(_) => continue
+                };
+                let script_p = p.join(&manifest.entry_point);
+                
+                // Only load .lua files!
+                if !manifest.entry_point.ends_with(".lua") {
+                    mod_log(&format!("[Skipped] {} (Non-Lua entry point: {})", manifest.name, manifest.entry_point));
+                    continue;
+                }
+
+                let code = fs::read_to_string(&script_p).unwrap_or_default();
+
+                let mod_dir_path = p.to_str().unwrap_or_default().replace("\\", "/") + "/";
+                let _ = lua.globals().set("MOD_DIR", mod_dir_path);
+
+                match lua.load(&code).set_name(&manifest.name).exec() {
+                    Ok(_) => mod_log(&format!("[LuaJIT] Loaded mod: {}", manifest.name)),
+                    Err(e) => mod_log(&format!("[Lua Error] in {}: {}", manifest.name, e)),
+                }
+            }
+        }
+    }
+
+    mod_log("[SBMAPI] LuaJIT Mod Loader Active.");
+    1.0
+}
+
+#[no_mangle]
+pub extern "C" fn is_event_active(name: *const c_char) -> f64 {
+    if name.is_null() { return 0.0; }
+    let ev_name = unsafe { CStr::from_ptr(name).to_str().unwrap_or_default() };
+    
+    let lua = LUA.lock().unwrap();
+    if let Ok(registry) = lua.globals().get::<_, Table>("EVENT_REGISTRY") {
+        if let Ok(list) = registry.get::<_, Table>(ev_name) {
+            if list.len().unwrap_or(0) > 0 { return 1.0; }
+        }
+    }
+    0.0
+}
+
+#[no_mangle]
+pub extern "C" fn emit_event(name: *const c_char, data: *const c_char) -> f64 {
+    if name.is_null() || data.is_null() { return 0.0; }
+    let ev_name = unsafe { CStr::from_ptr(name).to_str().unwrap_or_default() };
+    let ev_data = unsafe { CStr::from_ptr(data).to_str().unwrap_or_default() };
+
+    let lua = LUA.lock().unwrap();
+    if let Ok(registry) = lua.globals().get::<_, Table>("EVENT_REGISTRY") {
+        if let Ok(list) = registry.get::<_, Table>(ev_name) {
+            let len = list.len().unwrap_or(0);
+            for i in 1..=len {
+                if let Ok(func) = list.get::<_, Function>(i) {
+                    if let Err(e) = func.call::<_, ()>(ev_data.clone()) {
+                        mod_log(&format!("[Lua Error] in event '{}': {}", ev_name, e));
+                    }
+                }
+            }
+        }
+    }
+    1.0
+}
+
+#[no_mangle]
+pub extern "C" fn get_all_overrides() -> *const c_char {
+    let mut list = OVERRIDES.lock().unwrap();
+    let json = serde_json::to_string(&*list).unwrap_or_else(|_| "[]".to_string());
+    list.clear(); // Drain queue after reading
+    safe_cstring_ptr(json, &JSON_PTR_OVERRIDES)
+}
+
+#[no_mangle]
+pub extern "C" fn get_new_parts_json() -> *const c_char {
+    let list = NEW_PARTS.lock().unwrap();
+    let json = serde_json::to_string(&*list).unwrap_or_else(|_| "[]".to_string());
+    safe_cstring_ptr(json, &JSON_PTR_NEWPARTS)
+}
+
+#[no_mangle]
+pub extern "C" fn get_stadium_gimmicks() -> *const c_char {
+    let list = STADIUM_GIMMICKS.lock().unwrap();
+    let json = serde_json::to_string(&*list).unwrap_or_else(|_| "[]".to_string());
+    safe_cstring_ptr(json, &JSON_PTR_STADIUMS)
+}
+
+#[no_mangle]
+pub extern "C" fn get_instance_mutations() -> *const c_char {
+    let mut q = MUTATION_QUEUE.lock().unwrap();
+    let json = serde_json::to_string(&*q).unwrap_or_else(|_| "[]".to_string());
+    q.clear();
+    safe_cstring_ptr(json, &JSON_PTR_MUTATIONS)
+}
+
+#[no_mangle]
+pub extern "C" fn get_aura_spawns() -> *const c_char {
+    let mut q = AURA_QUEUE.lock().unwrap();
+    let json = serde_json::to_string(&*q).unwrap_or_else(|_| "[]".to_string());
+    q.clear();
+    safe_cstring_ptr(json, &JSON_PTR_AURAS)
+}
+
+#[no_mangle]
+pub extern "C" fn get_spawn_commands() -> *const c_char {
+    let mut q = SPAWN_QUEUE.lock().unwrap();
+    let json = serde_json::to_string(&*q).unwrap_or_else(|_| "[]".to_string());
+    q.clear();
+    safe_cstring_ptr(json, &JSON_PTR_SPAWNS)
+}
+
+#[no_mangle]
+pub extern "C" fn get_node_spawns() -> *const c_char {
+    let mut q = NODE_SPAWN_QUEUE.lock().unwrap();
+    let json = serde_json::to_string(&*q).unwrap_or_else(|_| "[]".to_string());
+    q.clear();
+    safe_cstring_ptr(json, &JSON_PTR_NODE_SPAWNS)
+}
+
+#[no_mangle]
+pub extern "C" fn get_draw_commands() -> *const c_char {
+    let mut q = DRAW_QUEUE.lock().unwrap();
+    let json = serde_json::to_string(&*q).unwrap_or_else(|_| "[]".to_string());
+    q.clear();
+    safe_cstring_ptr(json, &JSON_PTR_DRAW)
+}
+
+#[no_mangle]
+pub extern "C" fn get_random_gimmick(pool_type: f64) -> f64 {
+    let mod_gimmicks = REGISTERED_GIMMICKS.lock().unwrap();
+    let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let roll = (elapsed % 100) as u64;
+
+    if pool_type == 2.0 {
+        if !mod_gimmicks.is_empty() && roll < 35 { return mod_gimmicks[(elapsed % mod_gimmicks.len() as u128) as usize] as f64; }
+        else if roll >= 35 && roll < 55 { return 5.0; }
+    } else if pool_type == 1.0 {
+        if !mod_gimmicks.is_empty() && roll < 10 { return mod_gimmicks[(elapsed % mod_gimmicks.len() as u128) as usize] as f64; }
+    }
+    0.0
+}
+
+#[no_mangle]
+pub extern "C" fn get_mod_gimmick() -> f64 {
+    let gimmicks = REGISTERED_GIMMICKS.lock().unwrap();
+    if let Some(&first_id) = gimmicks.first() { first_id as f64 } else { 0.0 }
+}
+
+#[no_mangle]
+#[allow(non_snake_case)]
+pub extern "system" fn DllMain(_: *mut std::ffi::c_void, _: u32, _: *mut std::ffi::c_void) -> i32 { 1 }
