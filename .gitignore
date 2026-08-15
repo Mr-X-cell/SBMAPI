@@ -3,10 +3,8 @@ target/
 **/*.rs.bk
 Cargo.lock
 *.win
-*.exe
 *.dll
 *.dat
-*.xdelta
 music/
 audio/
 .sbmapi_temp/
