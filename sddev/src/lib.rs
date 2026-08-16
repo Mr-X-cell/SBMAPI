@@ -8,12 +8,12 @@ use std::ffi::{CString, CStr};
 use std::os::raw::c_char;
 use std::env;
 
-// --- Data Structures for GML Bridge ---
+// Structs for different points of data
 #[derive(Serialize, Clone, Debug)]
 struct Override { 
     target: String, 
     key: String, 
-    val: JsonValue // Accepts numbers, strings, booleans
+    val: JsonValue
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -29,7 +29,7 @@ struct NewPart {
     top_spin: f64, 
     balance: f64, 
     weight: f64,
-    unlocked: bool // Controls initial ownership status (inventoryNum)
+    unlocked: bool
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -58,16 +58,11 @@ struct DrawCommand { r#type: String, x1: f64, y1: f64, x2: f64, y2: f64, w: f64,
 #[derive(Deserialize, Clone, Debug)]
 struct ModManifest { name: String, version: String, entry_point: String }
 
-// --- Non-Blocking Console Logging Helper ---
 fn mod_log(msg: &str) {
-    // Print to standard output without forcing a synchronous flush
-    // to prevent pipe deadlocks with the launcher.
     println!("{}", msg);
 }
 
-// --- Safe CString Converter Helper ---
 fn safe_cstring_ptr(json_str: String, storage: &Mutex<CString>) -> *const c_char {
-    // Strip unexpected NUL bytes to prevent CString::new panics
     let safe_str = json_str.replace('\0', "");
     let c_str = CString::new(safe_str).unwrap_or_else(|_| CString::new("[]").unwrap());
     let ptr = c_str.as_ptr();
@@ -77,7 +72,7 @@ fn safe_cstring_ptr(json_str: String, storage: &Mutex<CString>) -> *const c_char
     ptr
 }
 
-// --- Global Statics ---
+// Quenues registries and pointers for mods
 lazy_static::lazy_static! {
     static ref OVERRIDES: Mutex<Vec<Override>> = Mutex::new(Vec::new());
     static ref NEW_PARTS: Mutex<Vec<NewPart>> = Mutex::new(Vec::new());
@@ -92,7 +87,6 @@ lazy_static::lazy_static! {
     static ref GIMMICK_REGISTRY: Mutex<HashMap<String, i32>> = Mutex::new(HashMap::new());
     static ref REGISTERED_GIMMICKS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
-    // CString Memory Pointers kept alive for GameMaker FFI Safety
     static ref JSON_PTR_MUTATIONS: Mutex<CString> = Mutex::new(CString::new("").unwrap());
     static ref JSON_PTR_OVERRIDES: Mutex<CString> = Mutex::new(CString::new("").unwrap());
     static ref JSON_PTR_NEWPARTS: Mutex<CString> = Mutex::new(CString::new("").unwrap());
@@ -101,8 +95,7 @@ lazy_static::lazy_static! {
     static ref JSON_PTR_SPAWNS: Mutex<CString> = Mutex::new(CString::new("").unwrap());
     static ref JSON_PTR_NODE_SPAWNS: Mutex<CString> = Mutex::new(CString::new("").unwrap());
     static ref JSON_PTR_DRAW: Mutex<CString> = Mutex::new(CString::new("").unwrap());
-
-    // Single Sandboxed LuaJIT State
+// Lua sandbox
     static ref LUA: Mutex<Lua> = Mutex::new(create_sandboxed_lua_state());
 }
 
@@ -112,22 +105,19 @@ fn create_sandboxed_lua_state() -> Lua {
         mlua::LuaOptions::default()
     ).expect("Failed to initialize LuaJIT state");
 
-    // Scope block ensures borrowing of 'lua' ends before returning it
     {
         let globals = lua.globals();
 
-        // 1. Logging
         let log_fn = lua.create_function(|_, msg: String| {
             mod_log(&format!("[Lua] {}", msg));
             Ok(())
         }).unwrap();
         globals.set("log", log_fn).unwrap();
 
-        // 2. Event Registry (Native Lua Table)
         let registry = lua.create_table().unwrap();
         globals.set("EVENT_REGISTRY", registry).unwrap();
 
-        // 3. subscribe function in Lua
+        // subscribe function for hooking
         let subscribe_fn = lua.create_function(|lua, (event_name, func): (String, Function)| {
             let registry: Table = lua.globals().get("EVENT_REGISTRY")?;
             let key = event_name.as_str();
@@ -145,7 +135,7 @@ fn create_sandboxed_lua_state() -> Lua {
         }).unwrap();
         globals.set("subscribe", subscribe_fn).unwrap();
 
-        // 4. emit_event call in Lua
+        // emit_event call in Lua
         let emit_fn = lua.create_function(|lua, (event_name, json_data): (String, String)| {
             let registry: Table = lua.globals().get("EVENT_REGISTRY")?;
             if let Ok(list) = registry.get::<_, Table>(event_name.as_str()) {
@@ -209,7 +199,7 @@ fn create_sandboxed_lua_state() -> Lua {
         }).unwrap();
         globals.set("read_content_file", read_content_file_fn).unwrap();
 
-        // 7. modify_instance (Supports numbers, strings, booleans)
+        // for modifying prexisting values 
         let modify_instance_fn = lua.create_function(|lua, (id, var_name, op, value): (f64, String, String, LuaValue)| {
             if id > 0.0 {
                 let json_val: JsonValue = lua.from_value(value).unwrap_or(JsonValue::Null);
