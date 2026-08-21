@@ -5,6 +5,10 @@
       "sprite": "SpartanAphrodite.png",
       "part_type": "aring",
       "unlocked": true,
+      "ability": {
+        "name": "Spear Thrust",
+        "description": "Deals piercing collision damage"
+      },
       "stats": { "accel": 3.0, "spin": 6.0, "balance": 7.0, "weight": 9.0 },
       "physics": { "height_spacing": 9.0, "width_scale": 1.05, "perimeter_weight": 0.7 }
     },
@@ -15,6 +19,14 @@
       "unlocked": true,
       "stats": { "accel": 0.0, "spin": 6.0, "balance": 8.0, "weight": 6.0 },
       "physics": { "height_spacing": 6.0, "width_scale": 1.1, "perimeter_weight": 0.6 }
+    },
+    {
+      "name": "Spear",
+      "sprite": "Spear.png",
+      "part_type": "spintip",
+      "unlocked": true,
+      "stats": { "accel": 5.0, "spin": -2.0, "balance": 4.0, "weight": 5.0 },
+      "physics": { "height_spacing": 8.0, "width_scale": 1.0, "perimeter_weight": 0.5 }
     }
   ]
 }
