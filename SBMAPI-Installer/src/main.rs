@@ -8,8 +8,8 @@ use std::process::Command;
 // EMBED ONLY XDELTA AND PATCHES (0 MB AUDIO IN DOWNLOAD!)
 // ==========================================================
 static XDELTA_EXE_BYTES: &[u8] = include_bytes!("../assets/xdelta3.exe");
-static XDELTA_PATCH_BYTES1: &[u8] = include_bytes!("../assets/data_win.xdelta");
-static XDELTA_PATCH_BYTES2: &[u8] = include_bytes!("../assets/Slayblade_exec.xdelta");
+static XDELTA_PATCH_BYTES1: &[u8] = include_bytes!("../assets/data_win01.xdelta");
+static XDELTA_PATCH_BYTES2: &[u8] = include_bytes!("../assets/Slayblade_exec01.xdelta");
 
 fn main() {
     println!("========================================");
@@ -34,7 +34,7 @@ fn main() {
     match run_installation_pipeline(&current_dir) {
         Ok(_) => {
             println!("\n[SUCCESS] SBMAPI Mod Loader installed successfully!");
-            println!("          All audio harvested, hit sounds copied to root, and game patched.");
+            println!("          Audio harvested and game patched cleanly.");
         }
         Err(e) => println!("\n[!] INSTALLATION FAILED: {}", e),
     }
@@ -65,7 +65,7 @@ fn run_installation_pipeline(game_dir: &PathBuf) -> Result<(), String> {
     // ------------------------------------------------------
     // STEP 1: Harvest all audio dynamically to music/
     // ------------------------------------------------------
-    println!("\n[Installer] Step 1/4: Harvesting game audio into music/ folder...");
+    println!("\n[Installer] Step 1/3: Harvesting game audio into music/ folder...");
     match harvest_all_audio_to_music(game_dir, &music_dir) {
         Ok(count) => println!("[Installer] Successfully harvested {} total audio tracks!", count),
         Err(e) => {
@@ -75,15 +75,9 @@ fn run_installation_pipeline(game_dir: &PathBuf) -> Result<(), String> {
     }
 
     // ------------------------------------------------------
-    // STEP 2: Copy hit1..hit9 to Game Root (Side-by-side with .exe)
+    // STEP 2: Patch GML Code into data.win
     // ------------------------------------------------------
-    println!("\n[Installer] Step 2/4: Copying hit sound effects to game root...");
-    copy_hit_sounds_to_root(&music_dir, game_dir);
-
-    // ------------------------------------------------------
-    // STEP 3: Patch GML Code into data.win
-    // ------------------------------------------------------
-    println!("\n[Installer] Step 3/4: Patching GML bytecode into data.win...");
+    println!("\n[Installer] Step 2/3: Patching GML bytecode into data.win...");
     let xdelta_data_status = Command::new(&xdelta_exe_path)
         .args([
             "-d", 
@@ -103,9 +97,9 @@ fn run_installation_pipeline(game_dir: &PathBuf) -> Result<(), String> {
     safe_replace_file(&data_win_temp, &data_win_path)?;
 
     // ------------------------------------------------------
-    // STEP 4: Patch Slayblade.exe (YYC -> VM Runner Hook)
+    // STEP 3: Patch Slayblade.exe (Runner Hook)
     // ------------------------------------------------------
-    println!("\n[Installer] Step 4/4: Patching Slayblade.exe runner...");
+    println!("\n[Installer] Step 3/3: Patching Slayblade.exe runner...");
     let xdelta_exec_status = Command::new(&xdelta_exe_path)
         .args([
             "-d", 
@@ -128,36 +122,6 @@ fn run_installation_pipeline(game_dir: &PathBuf) -> Result<(), String> {
     let _ = fs::remove_dir_all(&temp_dir);
 
     Ok(())
-}
-
-/// Copies hit1.ogg..hit9.ogg (and .wav) from music/ into the game root
-fn copy_hit_sounds_to_root(music_dir: &Path, game_dir: &Path) {
-    let hit_prefixes = ["hit", "sndHit", "snd_hit", "Hit"];
-    let extensions = ["ogg", "wav"];
-    let mut copied_count = 0;
-
-    for i in 1..=9 {
-        for ext in &extensions {
-            let target_filename = format!("hit{}.{}", i, ext);
-            let dst = game_dir.join(&target_filename);
-
-            // Check possible source names in music/ folder
-            for prefix in &hit_prefixes {
-                let src_filename = format!("{}{}.{}", prefix, i, ext);
-                let src = music_dir.join(&src_filename);
-
-                if src.exists() {
-                    if fs::copy(&src, &dst).is_ok() {
-                        println!("[Installer] Copied music/{} -> {}", src_filename, target_filename);
-                        copied_count += 1;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    println!("[Installer] Copied {} hit sound files to game root.", copied_count);
 }
 
 /// Safely replaces a target file, handling Windows handle locks and backup rollbacks
@@ -184,12 +148,10 @@ fn safe_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
 
 /// Header Sanitizer: Detects OGG or WAV stream and trims to exact payload bounds
 fn sanitize_audio_payload(raw_bytes: &[u8]) -> Option<(&[u8], &'static str)> {
-    // Check for OggS container
     if let Some(ogg_start) = raw_bytes.windows(4).position(|w| w == b"OggS") {
         return Some((&raw_bytes[ogg_start..], "ogg"));
     }
     
-    // Check for RIFF WAV container
     if let Some(wav_start) = raw_bytes.windows(4).position(|w| w == b"RIFF") {
         let wav_slice = &raw_bytes[wav_start..];
         if wav_slice.len() >= 8 {
@@ -212,28 +174,24 @@ fn harvest_all_audio_to_music(game_dir: &Path, music_dir: &Path) -> Result<usize
 
     let mut total_extracted = 0;
 
-    // 1. Build unified (GroupID, AudioID) -> SoundName map from data.win SOND chunk
     let sond_map = if data_win_path.exists() {
         parse_sond_manifest(&data_win_path).unwrap_or_default()
     } else {
         HashMap::new()
     };
 
-    // 2. Extract embedded audio from data.win (Group 0)
     if data_win_path.exists() {
         if let Ok(count) = extract_audo_chunk(&data_win_path, 0, &sond_map, music_dir) {
             total_extracted += count;
         }
     }
 
-    // 3. Extract embedded audio from audiogroup1.dat (Group 1)
     if audiogroup_path.exists() {
         if let Ok(count) = extract_audo_chunk(&audiogroup_path, 1, &sond_map, music_dir) {
             total_extracted += count;
         }
     }
 
-    // 4. Move any loose .ogg or .wav files sitting in the root folder into music/
     if let Ok(entries) = fs::read_dir(game_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -287,13 +245,11 @@ fn parse_sond_manifest(data_win_path: &Path) -> Result<HashMap<(u32, u32), Strin
         let name_ptr = u32::from_le_bytes(bytes[entry_pos..entry_pos + 4].try_into().unwrap()) as usize;
         let file_ptr = u32::from_le_bytes(bytes[entry_pos + 12..entry_pos + 16].try_into().unwrap()) as usize;
         
-        // Group ID is at +28 (or +32), Audio ID is at +32 (or +36)
         let group_id = u32::from_le_bytes(bytes[entry_pos + 28..entry_pos + 32].try_into().unwrap());
         let audio_id = u32::from_le_bytes(bytes[entry_pos + 32..entry_pos + 36].try_into().unwrap());
 
         let mut sound_name = read_gm_string(&bytes, name_ptr);
 
-        // Fallback to filename string if asset name has an extension or is missing
         if sound_name.is_none() || sound_name.as_ref().map_or(true, |s| s.contains('.')) {
             if let Some(file_str) = read_gm_string(&bytes, file_ptr) {
                 let clean_file = file_str.split('.').next().unwrap_or(&file_str).to_string();
@@ -349,7 +305,6 @@ fn extract_audo_chunk(
                 let raw_bytes = &bytes[start..end];
 
                 if let Some((clean_bytes, ext)) = sanitize_audio_payload(raw_bytes) {
-                    // Match against SOND map for this specific (group_id, audio_id)
                     let sound_name = sond_map
                         .get(&(group_id, i as u32))
                         .cloned()

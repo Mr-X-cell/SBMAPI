@@ -1,8 +1,11 @@
 use std::env;
+use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
+
+const DEFAULT_APP_ID: &str = "4117730";
 
 fn main() {
     // Check if --verbose flag was passed to sbmapi
@@ -31,10 +34,35 @@ fn main() {
         return;
     }
 
+    // --- STEAM RESTART FIX: Handle steam_appid.txt & Read-Only lock ---
+    let appid_path = launcher_dir.join("steam_appid.txt");
+    let app_id = if appid_path.exists() {
+        fs::read_to_string(&appid_path)
+            .unwrap_or_else(|_| DEFAULT_APP_ID.to_string())
+            .trim()
+            .to_string()
+    } else {
+        // Write the file if missing
+        let _ = fs::write(&appid_path, DEFAULT_APP_ID);
+        DEFAULT_APP_ID.to_string()
+    };
+
+    // Lock the file as Read-Only so Steamworks SDK cannot delete it
+    if let Ok(metadata) = fs::metadata(&appid_path) {
+        let mut permissions = metadata.permissions();
+        permissions.set_readonly(true);
+        let _ = fs::set_permissions(&appid_path, permissions);
+    }
+
     // Prepare game command
     let mut command = Command::new(&game_exe_path);
+
+    // --- STEAM RESTART FIX: Inject App ID into process memory ---
+    command.env("SteamAppId", &app_id);
+    command.env("SteamGameId", &app_id);
+
     command.arg("--modded");
-    
+
     if is_verbose {
         command.arg("--verbose");
     }
@@ -56,7 +84,11 @@ fn main() {
     };
 
     if is_verbose {
-        println!("[Launcher] Process started (PID: {}). Hooking logs...\n", child.id());
+        println!(
+            "[Launcher] Process started (PID: {} | AppID: {}). Hooking logs...\n",
+            child.id(),
+            app_id
+        );
     }
 
     let stdout = child.stdout.take();

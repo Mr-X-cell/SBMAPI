@@ -12,3 +12,5 @@ windows-sys = { version = "0.52", features = [
     "Win32_Foundation",
     "Win32_Security"
 ] }
+[build-dependencies]
+winres = "0.1"
