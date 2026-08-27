@@ -78,6 +78,7 @@ for i = 1, #mods do
                     -- 3. Register part with GameMaker engine note: some are not necisary 
                     add_part(
                         item.name,
+                        normalized_type,
                         mod_sprite_path,
                         ability_name,
                         mod_desc,

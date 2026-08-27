@@ -8,7 +8,7 @@ local SLAYPIZZA_STAGES = {
         --Sets the node type to avoid conflict between mods
         node_type = "tony_boss",
         --Spawn coordinates
-        spawn_x = 2089, spawn_y = 3855,
+        spawn_x = 2789, spawn_y = 3655,
         --upper text = text0, Middle text = text1, Bottom text = text2
         card = { text0 = "Slayblade Pizza", text1 = "STAGE 1 BOSS", text2 = "REWARD: New part" },
         -- name sets the nametag, parts specifies the parts used if left blank it will be random, level is bugged so it will currently match the player level, payout determines the bet of the match.
@@ -18,7 +18,7 @@ local SLAYPIZZA_STAGES = {
     },
     {
         node_type = "camilla_boss",
-        spawn_x = 2039, spawn_y = 3855,
+        spawn_x = 2739, spawn_y = 3655,
         card = { text0 = "Slayblade Pizza", text1 = "STAGE 2 BOSS", text2 = "REWARD: New part" },
         --arena gimmick specifies if a specific arena gimmick should be used (needs to be updated)
         opponent = { name = "Camilla", parts = {"Veggie Pizza"}, level = 10, payout = 0, arena_gimmick = 90 },
@@ -26,7 +26,7 @@ local SLAYPIZZA_STAGES = {
     },
     {
         node_type = "mario_boss",
-        spawn_x = 2039, spawn_y = 3855,
+        spawn_x = 2739, spawn_y = 3655,
         card = { text0 = "Slayblade Pizza", text1 = "STAGE 3 BOSS", text2 = "REWARD: 3 New parts" },
         opponent = { name = "Mario", parts = {"Fish Pizza"}, level = 15, payout = 0, arena_gimmick = 90 },
         unlock_parts = {"Fish Pizza", "Stacked Pepperoni Pizza", "Stacked Veggie Pizza"}

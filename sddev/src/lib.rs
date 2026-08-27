@@ -10,13 +10,28 @@ use std::sync::Mutex;
 
 const DEFAULT_APP_ID: &str = "4117730";
 
-// --- STRUCTS FOR DATA QUEUES ---
+// --- DATA STRUCTURES ---
 
 #[derive(Serialize, Clone, Debug)]
 struct Override {
     target: String,
     key: String,
     val: JsonValue,
+}
+
+#[derive(Serialize, Clone, Debug)]
+struct LocEntry {
+    key: String,
+    lang: String,
+    text: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
+struct CustomLanguage {
+    id: i32,
+    code: String,
+    display_name: String,
+    base_lang: String,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -100,10 +115,19 @@ struct ModManifest {
     #[serde(default = "default_author")]
     author: String,
     entry_point: String,
+    // Lower loads first. Core libraries (Menulib, NodeLib, Bladelib, etc.) should
+    // set this low (e.g. 0-10) in their manifest.json. Regular mods can omit it
+    // and get the default below, which loads after any declared library.
+    #[serde(default = "default_priority")]
+    priority: i32,
 }
 
 fn default_author() -> String {
     "Unknown".to_string()
+}
+
+fn default_priority() -> i32 {
+    100
 }
 
 fn mod_log(msg: &str) {
@@ -120,9 +144,16 @@ fn safe_cstring_ptr(json_str: String, storage: &Mutex<CString>) -> *const c_char
     ptr
 }
 
-// --- QUEUES, REGISTRIES, AND STRING POINTERS ---
+// --- GLOBAL BUFFERS ---
 
 lazy_static::lazy_static! {
+    static ref LOC_QUEUE: Mutex<Vec<LocEntry>> = Mutex::new(Vec::new());
+    static ref JSON_PTR_LOC: Mutex<CString> = Mutex::new(CString::new("").unwrap());
+
+    static ref LANG_COUNTER: Mutex<i32> = Mutex::new(100);
+    static ref CUSTOM_LANGUAGES: Mutex<Vec<CustomLanguage>> = Mutex::new(Vec::new());
+    static ref JSON_PTR_LANGS: Mutex<CString> = Mutex::new(CString::new("").unwrap());
+
     static ref OVERRIDES: Mutex<Vec<Override>> = Mutex::new(Vec::new());
     static ref NEW_PARTS: Mutex<Vec<NewPart>> = Mutex::new(Vec::new());
     static ref STADIUM_GIMMICKS: Mutex<Vec<StadiumGimmick>> = Mutex::new(Vec::new());
@@ -133,7 +164,7 @@ lazy_static::lazy_static! {
     static ref NODE_SPAWN_QUEUE: Mutex<Vec<NodeSpawnCommand>> = Mutex::new(Vec::new());
     static ref LOADED_MODS: Mutex<Vec<ModManifest>> = Mutex::new(Vec::new());
 
-    static ref GIMMICK_COUNTER: Mutex<i32> = Mutex::new(90);
+    static ref GIMMICK_COUNTER: Mutex<i32> = Mutex::new(100);
     static ref GIMMICK_REGISTRY: Mutex<HashMap<String, i32>> = Mutex::new(HashMap::new());
     static ref REGISTERED_GIMMICKS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
@@ -147,18 +178,17 @@ lazy_static::lazy_static! {
     static ref JSON_PTR_DRAW: Mutex<CString> = Mutex::new(CString::new("").unwrap());
     static ref JSON_PTR_MODS: Mutex<CString> = Mutex::new(CString::new("").unwrap());
 
-    // Sandboxed Lua State
     static ref LUA: Mutex<Lua> = Mutex::new(create_sandboxed_lua_state());
 }
 
-// --- SANDBOXED LUA ENVIRONMENT ---
+// --- LUA SANDBOX ---
 
 fn create_sandboxed_lua_state() -> Lua {
     let lua = Lua::new_with(
         StdLib::MATH | StdLib::STRING | StdLib::TABLE,
         mlua::LuaOptions::default(),
     )
-    .expect("Failed to initialize LuaJIT state");
+    .expect("Failed to initialize Lua state");
 
     {
         let globals = lua.globals();
@@ -215,7 +245,39 @@ fn create_sandboxed_lua_state() -> Lua {
             .unwrap();
         globals.set("emit_event", emit_fn).unwrap();
 
-        // 5. JSON Parser
+        // 5. Localization Injector
+        let add_loc_fn = lua
+            .create_function(|_, (key, lang, text): (String, String, String)| {
+                LOC_QUEUE.lock().unwrap().push(LocEntry { key, lang, text });
+                Ok(())
+            })
+            .unwrap();
+        globals.set("add_translation", add_loc_fn).unwrap();
+
+        // 6. Custom Language Registration
+        let register_lang_fn = lua
+            .create_function(|_, (code, display_name, base_lang): (String, String, String)| {
+                let mut counter = LANG_COUNTER.lock().unwrap();
+                let assigned_id = *counter;
+                *counter += 1;
+
+                CUSTOM_LANGUAGES.lock().unwrap().push(CustomLanguage {
+                    id: assigned_id,
+                    code,
+                    display_name: display_name.clone(),
+                    base_lang,
+                });
+
+                mod_log(&format!(
+                    "[i18n] Registered custom language '{}' with ID {}",
+                    display_name, assigned_id
+                ));
+                Ok(assigned_id as f64)
+            })
+            .unwrap();
+        globals.set("register_language", register_lang_fn).unwrap();
+
+        // 7. JSON Parser
         let parse_json_fn = lua
             .create_function(|lua, json_str: String| {
                 let v: JsonValue = serde_json::from_str(&json_str).unwrap_or(JsonValue::Null);
@@ -224,7 +286,7 @@ fn create_sandboxed_lua_state() -> Lua {
             .unwrap();
         globals.set("parse_json", parse_json_fn).unwrap();
 
-        // 6. Content Patcher Helpers
+        // 8. Mod Folders & File Reader
         let get_mod_folders_fn = lua
             .create_function(|lua, ()| {
                 let list = lua.create_table()?;
@@ -264,6 +326,7 @@ fn create_sandboxed_lua_state() -> Lua {
                         if p.is_file()
                             && p.extension().map_or(false, |ext| ext == "json")
                             && p.file_name().unwrap_or_default() != "manifest.json"
+                            && p.file_name().unwrap_or_default() != "lang.json"
                         {
                             return Ok(fs::read_to_string(p).unwrap_or_default());
                         }
@@ -272,11 +335,26 @@ fn create_sandboxed_lua_state() -> Lua {
                 Ok(String::new())
             })
             .unwrap();
-        globals
-            .set("read_content_file", read_content_file_fn)
-            .unwrap();
+        globals.set("read_content_file", read_content_file_fn).unwrap();
 
-        // 7. Instance Mutator
+        let read_mod_file_fn = lua
+            .create_function(|_, (folder, filename): (String, String)| {
+                let clean_file = filename.replace("..", "").replace('\\', "/");
+                let mut path = env::current_exe().unwrap_or_default();
+                path.pop();
+                path.push("mods");
+                path.push(&folder);
+                path.push(&clean_file);
+
+                if path.exists() && path.is_file() {
+                    return Ok(fs::read_to_string(path).unwrap_or_default());
+                }
+                Ok(String::new())
+            })
+            .unwrap();
+        globals.set("read_mod_file", read_mod_file_fn).unwrap();
+
+        // 9. Instance Mutation
         let modify_instance_fn = lua
             .create_function(
                 |lua, (id, var_name, op, value): (f64, String, String, LuaValue)| {
@@ -295,25 +373,22 @@ fn create_sandboxed_lua_state() -> Lua {
             .unwrap();
         globals.set("modify_instance", modify_instance_fn).unwrap();
 
-        // 8. Aura Spawner
+        // 10. Spawners
         let spawn_aura_fn = lua
-            .create_function(
-                |_, (x, y, target_id, on_hit): (f64, f64, f64, f64)| {
-                    AURA_QUEUE.lock().unwrap().push(AuraSpawn {
-                        x,
-                        y,
-                        target_id,
-                        sprite: "sprAura_DamageAura".to_string(),
-                        on_hit,
-                        each_step: 0.0,
-                    });
-                    Ok(())
-                },
-            )
+            .create_function(|_, (x, y, target_id, on_hit): (f64, f64, f64, f64)| {
+                AURA_QUEUE.lock().unwrap().push(AuraSpawn {
+                    x,
+                    y,
+                    target_id,
+                    sprite: "sprAura_DamageAura".to_string(),
+                    on_hit,
+                    each_step: 0.0,
+                });
+                Ok(())
+            })
             .unwrap();
         globals.set("spawn_aura", spawn_aura_fn).unwrap();
 
-        // 9. Object Spawner
         let spawn_obj_fn = lua
             .create_function(
                 |_,
@@ -341,7 +416,6 @@ fn create_sandboxed_lua_state() -> Lua {
             .unwrap();
         globals.set("spawn_object", spawn_obj_fn).unwrap();
 
-        // 10. Node Spawner
         let spawn_node_fn = lua
             .create_function(|_, (x, y, node_type): (f64, f64, String)| {
                 NODE_SPAWN_QUEUE
@@ -353,7 +427,7 @@ fn create_sandboxed_lua_state() -> Lua {
             .unwrap();
         globals.set("spawn_node", spawn_node_fn).unwrap();
 
-        // 11. Line Drawer
+        // 11. Draw Commands
         let draw_line_fn = lua
             .create_function(
                 |_,
@@ -384,7 +458,7 @@ fn create_sandboxed_lua_state() -> Lua {
             .unwrap();
         globals.set("draw_line", draw_line_fn).unwrap();
 
-        // 12. Arena Gimmick Registration
+        // 12. Gimmick Registration
         let register_gimmick_fn = lua
             .create_function(|_, name: String| {
                 let mut registry = GIMMICK_REGISTRY.lock().unwrap();
@@ -399,29 +473,23 @@ fn create_sandboxed_lua_state() -> Lua {
                 Ok(assigned_id as f64)
             })
             .unwrap();
-        globals
-            .set("register_arena_gimmick", register_gimmick_fn)
-            .unwrap();
+        globals.set("register_arena_gimmick", register_gimmick_fn).unwrap();
 
-        // 13. Global Struct Overrides
+        // 13. Global Overrides
         let modify_global_fn = lua
-            .create_function(
-                |lua, (target, key, val): (String, String, LuaValue)| {
-                    let json_val: JsonValue = lua.from_value(val).unwrap_or(JsonValue::Null);
-                    OVERRIDES.lock().unwrap().push(Override {
-                        target,
-                        key,
-                        val: json_val,
-                    });
-                    Ok(())
-                },
-            )
+            .create_function(|lua, (target, key, val): (String, String, LuaValue)| {
+                let json_val: JsonValue = lua.from_value(val).unwrap_or(JsonValue::Null);
+                OVERRIDES.lock().unwrap().push(Override {
+                    target,
+                    key,
+                    val: json_val,
+                });
+                Ok(())
+            })
             .unwrap();
-        globals
-            .set("modify_global_struct", modify_global_fn)
-            .unwrap();
+        globals.set("modify_global_struct", modify_global_fn).unwrap();
 
-        // 14. Add Custom Blade Part (Includes normalized part_type)
+        // 14. Add Custom Blade Part (Exact 13 Arguments Matching bladelib.lua)
         let add_part_fn = lua
             .create_function(
                 |_,
@@ -505,19 +573,6 @@ fn create_sandboxed_lua_state() -> Lua {
                     .unwrap(),
             )
             .unwrap();
-        globals
-            .set(
-                "math_vec_normalize",
-                lua.create_function(|lua, (x, y): (f64, f64)| {
-                    let len = x.hypot(y).max(0.0001);
-                    let t = lua.create_table()?;
-                    t.set("x", x / len)?;
-                    t.set("y", y / len)?;
-                    Ok(t)
-                })
-                .unwrap(),
-            )
-            .unwrap();
     }
 
     lua
@@ -540,7 +595,6 @@ pub extern "C" fn bridge_log(msg: *const c_char) -> f64 {
 pub extern "C" fn init_mod_loader() -> f64 {
     mod_log("[SBMAPI] Initializing LuaJIT Mod Loader...");
 
-    // Maintain Steam environment variables in memory
     env::set_var("SteamAppId", DEFAULT_APP_ID);
     env::set_var("SteamGameId", DEFAULT_APP_ID);
 
@@ -558,56 +612,111 @@ pub extern "C" fn init_mod_loader() -> f64 {
     loaded_mods.clear();
 
     if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                let manifest_p = p.join("manifest.json");
-                if !manifest_p.exists() {
-                    continue;
-                }
+        let mod_dirs: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
 
-                let content = fs::read_to_string(&manifest_p).unwrap_or_default();
-                let manifest: ModManifest =
-                    match serde_json::from_str(&content.trim_start_matches('\u{feff}')) {
-                        Ok(m) => m,
-                        Err(e) => {
-                            mod_log(&format!(
-                                "[Error] Failed to parse manifest in {:?}: {}",
-                                p.file_name().unwrap_or_default(),
-                                e
-                            ));
-                            continue;
-                        }
-                    };
+        // Parse every manifest up front so we can sort by an explicit, declared
+        // priority instead of guessing intent from the folder name on disk.
+        // Folder names (Steam Workshop IDs, zip-extracted names, etc.) don't
+        // reliably contain "lib"/"menu" even for mods that ARE libraries, so a
+        // substring-based sort silently falls back to plain alphabetical order
+        // and libraries can end up loading after mods that depend on them.
+        let mut parsed: Vec<(std::path::PathBuf, ModManifest)> = Vec::new();
+        for p in mod_dirs {
+            let manifest_p = p.join("manifest.json");
+            if !manifest_p.exists() {
+                continue;
+            }
 
-                // Track mod for the in-game Mod Menu
-                loaded_mods.push(manifest.clone());
-
-                let script_p = p.join(&manifest.entry_point);
-
-                // Only load valid .lua entry points
-                if !manifest.entry_point.ends_with(".lua") {
+            let content = fs::read_to_string(&manifest_p).unwrap_or_default();
+            let manifest: ModManifest = match serde_json::from_str(&content.trim_start_matches('\u{feff}')) {
+                Ok(m) => m,
+                Err(e) => {
                     mod_log(&format!(
-                        "[Skipped] {} (Non-Lua entry point: {})",
-                        manifest.name, manifest.entry_point
+                        "[Error] Failed to parse manifest in {:?}: {}",
+                        p.file_name().unwrap_or_default(),
+                        e
                     ));
                     continue;
                 }
+            };
 
-                let code = fs::read_to_string(&script_p).unwrap_or_default();
-                let mod_dir_path = p.to_str().unwrap_or_default().replace("\\", "/") + "/";
-                let _ = lua.globals().set("MOD_DIR", mod_dir_path);
+            parsed.push((p, manifest));
+        }
 
-                match lua.load(&code).set_name(&manifest.name).exec() {
-                    Ok(_) => mod_log(&format!("[LuaJIT] Loaded mod: {}", manifest.name)),
-                    Err(e) => mod_log(&format!("[Lua Error] in {}: {}", manifest.name, e)),
+        // Lower priority loads first; ties break alphabetically by mod name so
+        // order stays deterministic across runs regardless of folder names.
+        parsed.sort_by(|(_, a), (_, b)| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+
+        for (p, manifest) in parsed {
+            loaded_mods.push(manifest.clone());
+
+            let lang_p = p.join("lang.json");
+            if lang_p.exists() {
+                if let Ok(lang_content) = fs::read_to_string(&lang_p) {
+                    if let Ok(dict) =
+                        serde_json::from_str::<HashMap<String, HashMap<String, String>>>(&lang_content)
+                    {
+                        let mut loc_queue = LOC_QUEUE.lock().unwrap();
+                        for (key, lang_map) in dict {
+                            for (lang, text) in lang_map {
+                                loc_queue.push(LocEntry {
+                                    key: key.clone(),
+                                    lang,
+                                    text,
+                                });
+                            }
+                        }
+                        mod_log(&format!("[i18n] Auto-loaded lang.json for {}", manifest.name));
+                    }
                 }
+            }
+
+            let script_p = p.join(&manifest.entry_point);
+
+            if !manifest.entry_point.ends_with(".lua") {
+                mod_log(&format!(
+                    "[Skipped] {} (Non-Lua entry point: {})",
+                    manifest.name, manifest.entry_point
+                ));
+                continue;
+            }
+
+            let code = fs::read_to_string(&script_p).unwrap_or_default();
+            let mod_dir_path = p.to_str().unwrap_or_default().replace('\\', "/") + "/";
+            let _ = lua.globals().set("MOD_DIR", mod_dir_path);
+
+            match lua.load(&code).set_name(&manifest.name).exec() {
+                Ok(_) => mod_log(&format!("[LuaJIT] Loaded mod: {}", manifest.name)),
+                Err(e) => mod_log(&format!("[Lua Error] in {}: {}", manifest.name, e)),
             }
         }
     }
 
     mod_log("[SBMAPI] LuaJIT Mod Loader Active.");
     1.0
+}
+
+#[no_mangle]
+pub extern "C" fn get_localization_json() -> *const c_char {
+    let mut list = LOC_QUEUE.lock().unwrap();
+    let json = serde_json::to_string(&*list).unwrap_or_else(|_| "[]".to_string());
+    list.clear();
+    safe_cstring_ptr(json, &JSON_PTR_LOC)
+}
+
+#[no_mangle]
+pub extern "C" fn get_custom_languages_json() -> *const c_char {
+    let list = CUSTOM_LANGUAGES.lock().unwrap();
+    let json = serde_json::to_string(&*list).unwrap_or_else(|_| "[]".to_string());
+    safe_cstring_ptr(json, &JSON_PTR_LANGS)
 }
 
 #[no_mangle]
