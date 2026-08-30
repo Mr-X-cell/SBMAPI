@@ -1,4 +1,5 @@
 {
+    "manifest_version": "1.0.0",
     "name": "NodeLib",
     "version": "1.0.0",
     "author": "Schoolboy",
