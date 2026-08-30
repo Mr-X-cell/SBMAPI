@@ -1,4 +1,5 @@
 use mlua::{Function, Lua, LuaSerdeExt, StdLib, Table, Value as LuaValue};
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
@@ -110,8 +111,9 @@ struct DrawCommand {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct ModManifest {
+    manifest_version: Version,
     name: String,
-    version: String,
+    version: Version,
     #[serde(default = "default_author")]
     author: String,
     entry_point: String,
@@ -632,8 +634,11 @@ pub extern "C" fn init_mod_loader() -> f64 {
             }
 
             let content = fs::read_to_string(&manifest_p).unwrap_or_default();
-            let manifest: ModManifest = match serde_json::from_str(&content.trim_start_matches('\u{feff}')) {
-                Ok(m) => m,
+            let manifest: ModManifest = match serde_json::from_str::<ModManifest>(content.trim_start_matches('\u{feff}')) {
+                Ok(m) => {
+                    mod_log(&format!("[SBMAPI] Found mod {} v{} with manifest {}", m.name, m.version, m.manifest_version));
+                    m
+                },
                 Err(e) => {
                     mod_log(&format!(
                         "[Error] Failed to parse manifest in {:?}: {}",
