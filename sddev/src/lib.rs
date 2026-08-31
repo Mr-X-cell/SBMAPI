@@ -1,5 +1,5 @@
 use mlua::{Function, Lua, LuaSerdeExt, StdLib, Table, Value as LuaValue};
-use semver::Version;
+use semver::{Version,VersionReq};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
@@ -114,6 +114,8 @@ struct ModManifest {
     manifest_version: Version,
     name: String,
     version: Version,
+    #[serde(default = "default_deps")]
+    depends: Vec<Dep>,
     #[serde(default = "default_author")]
     author: String,
     entry_point: String,
@@ -122,6 +124,40 @@ struct ModManifest {
     // and get the default below, which loads after any declared library.
     #[serde(default = "default_priority")]
     priority: i32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(try_from = "&str")]
+struct Dep {
+    name: String,
+    constraint: VersionReq,
+}
+
+impl<'a> TryFrom<&'a str> for Dep {
+    type Error = &'static str;
+
+    fn try_from(value: &'a str) -> Result<Self, Self::Error> {
+        // Example: Bladelib~1.0.0
+        //          Physicslib =1.2.5
+        //          stadiumlib > 1.0.2
+        let re = regex::Regex::new(r"(\w*)\s?((?:>=|<=|[\^<>=~])\s?[\d\.]+|\*)").unwrap();
+        let Some(caps) = re.captures(value) else {
+            return Err("Error in dependency string: unable to match both dependency name and constraint");
+        };
+        if let Ok(c) = VersionReq::parse(&caps[2]) {
+            Ok(Self {
+                name: caps[1].to_string(),
+                constraint: c
+            })
+        } else {
+            Err("Error in dependency string: failed to parse version")
+        }
+        
+    }
+}
+
+fn default_deps() -> Vec<Dep> {
+    Vec::new()
 }
 
 fn default_author() -> String {
@@ -182,6 +218,8 @@ lazy_static::lazy_static! {
 
     static ref LUA: Mutex<Lua> = Mutex::new(create_sandboxed_lua_state());
 }
+
+static RESERVED : [&str; 4] = ["Bladelib", "Physicslib", "Stadiumlib", "Nodelib"];
 
 // --- LUA SANDBOX ---
 
@@ -648,6 +686,11 @@ pub extern "C" fn init_mod_loader() -> f64 {
                     continue;
                 }
             };
+            // Core deps probably won't have deps, but others are more likely to
+            if !RESERVED.contains(&manifest.name.as_str()) && (manifest.depends.is_empty() || manifest.manifest_version.lt(&Version::parse("1.0.0").unwrap())) {
+                mod_log(&format!("[SBMAPI] Warning: Mod {} has no dependencies. Is this an error?", manifest.name));
+            }
+            mod_log(&format!("[SBMAPI-Verbose] Mod {:?} has dependencies {:#?}", manifest.name, manifest.depends.clone().into_iter().map(|e| e.name + &e.constraint.to_string()).collect::<Vec<String>>()));
 
             parsed.push((p, manifest));
         }

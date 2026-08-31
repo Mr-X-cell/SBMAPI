@@ -1,6 +1,7 @@
 {
     "manifest_version": "1.0.0",
     "name": "Stadiumlib",
+    "depends":[],
     "author": "Schoolboy",
     "version": "1.0.0",
     "entry_point": "main.lua"

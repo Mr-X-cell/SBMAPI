@@ -1,6 +1,7 @@
 {
     "manifest_version": "1.0.0",
     "name": "Xrail",
+    "depends":["Stadiumlib>=1","Physicslib=1.0.0"],
     "author": "Schoolboy",
     "version": "1.0.0",
     "entry_point": "main.lua"

@@ -1,6 +1,7 @@
 {
     "manifest_version": "1.0.0",
-    "name": "NodeLib",
+    "name": "Nodelib",
+    "depends":[],
     "version": "1.0.0",
     "author": "Schoolboy",
     "entry_point": "main.lua"
