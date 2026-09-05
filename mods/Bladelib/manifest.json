@@ -1,5 +1,5 @@
 {
-    "manifest_version": "1.0.0",
+    "manifest_version": "1.1.0",
     "name": "Bladelib",
     "version": "1.0.0",
     "entry_point": "main.lua"
