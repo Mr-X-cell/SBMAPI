@@ -1,12 +1,14 @@
 use mlua::{Function, Lua, LuaSerdeExt, StdLib, Table, Value as LuaValue};
+use semver::{Version,VersionReq};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-use std::collections::HashMap;
-use std::env;
+use solvent::DepGraph;
+use std::collections::{HashMap, HashSet};
+use std::{env, panic};
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::os::raw::c_char;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 const DEFAULT_APP_ID: &str = "4117730";
 
@@ -110,16 +112,71 @@ struct DrawCommand {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct ModManifest {
+    manifest_version: Version,
     name: String,
-    version: String,
+    version: Version,
     #[serde(default = "default_author")]
     author: String,
     entry_point: String,
     // Lower loads first. Core libraries (Menulib, NodeLib, Bladelib, etc.) should
     // set this low (e.g. 0-10) in their manifest.json. Regular mods can omit it
     // and get the default below, which loads after any declared library.
+    // Manifest 1.0.0 compat
     #[serde(default = "default_priority")]
     priority: i32,
+
+    // Specify dependency version constraints in JSON with the form
+    //  "depends": ["Bladelib>1.0.0","Stadiumlib~1.0.0"]
+    // If a mod uses an older manifest version and it is a dependency of another mod,
+    // a warning will issue. If a mod with an older manifest version is an older
+    // version, it will be loaded after all of the newer manifest mods to
+    // naively attempt compatibility.
+    // Manifest 1.1.0
+    #[serde(default = "default_deps")]
+    depends: HashSet<Dep>,
+}
+
+impl PartialEq for ModManifest {
+    fn eq(&self, other: &Self) -> bool {
+        // HashSet<_> compares element-wise, and Dep derives Eq
+        self.depends == other.depends
+    }
+}
+
+impl Eq for ModManifest {}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(try_from = "&str")]
+struct Dep {
+    name: String,
+    constraint: VersionReq,
+}
+
+impl<'a> TryFrom<&'a str> for Dep {
+    type Error = &'static str;
+
+    fn try_from(value: &'a str) -> Result<Self, Self::Error> {
+        // Example: Bladelib~1.0.0
+        //          Physicslib =1.2.5
+        //          stadiumlib > 1.0.2
+        let re = regex::Regex::new(r"(\w*)\s?((?:>=|<=|[\^<>=~])\s?[\d\.]+|\*)").unwrap();
+        let Some(caps) = re.captures(value) else {
+            return Err("Error in dependency string: unable to match both dependency name and constraint");
+        };
+        if let Ok(c) = VersionReq::parse(&caps[2]) {
+            Ok(Self {
+                name: caps[1].to_string(),
+                constraint: c
+            })
+        } else {
+            Err("Error in dependency string: failed to parse version")
+        }
+        
+    }
+}
+
+fn default_deps() -> HashSet<Dep> {
+    HashSet::new()
 }
 
 fn default_author() -> String {
@@ -180,6 +237,8 @@ lazy_static::lazy_static! {
 
     static ref LUA: Mutex<Lua> = Mutex::new(create_sandboxed_lua_state());
 }
+
+static RESERVED : [&str; 4] = ["Bladelib", "Physicslib", "Stadiumlib", "Nodelib"];
 
 // --- LUA SANDBOX ---
 
@@ -632,8 +691,11 @@ pub extern "C" fn init_mod_loader() -> f64 {
             }
 
             let content = fs::read_to_string(&manifest_p).unwrap_or_default();
-            let manifest: ModManifest = match serde_json::from_str(&content.trim_start_matches('\u{feff}')) {
-                Ok(m) => m,
+            let manifest: ModManifest = match serde_json::from_str::<ModManifest>(content.trim_start_matches('\u{feff}')) {
+                Ok(m) => {
+                    mod_log(&format!("[SBMAPI] Found mod {} v{} with manifest {}", m.name, m.version, m.manifest_version));
+                    m
+                },
                 Err(e) => {
                     mod_log(&format!(
                         "[Error] Failed to parse manifest in {:?}: {}",
@@ -643,65 +705,169 @@ pub extern "C" fn init_mod_loader() -> f64 {
                     continue;
                 }
             };
+            // Core deps probably won't have deps, but others are more likely to
+            if !manifest.depends.is_empty() {
+                if manifest.manifest_version.lt(&Version::parse("1.1.0").unwrap()) {
+                    mod_log(&format!("[SBMAPI] Warning: Mod {} has dependencies but an outdated manifest version. Is this an error?", manifest.name));
+                }
+                mod_log(&format!("[SBMAPI-Verbose] Mod {:?} has dependencies {:#?}", manifest.name, manifest.depends.clone().into_iter().map(|e| e.name + &e.constraint.to_string()).collect::<Vec<String>>()));
+            } else if !RESERVED.contains(&manifest.name.as_str()) {
+                mod_log(&format!("[SBMAPI] Warning: Mod {} has no dependencies. Is this an error?", manifest.name));
+            }
 
             parsed.push((p, manifest));
         }
 
+        // TODO: This is a brittle pattern for handling manifest_version inconsistencies and won't scale.
+        // To scale it anyway, add an 'if' check above the min compat version and 
+        // change behavior accordingly.
+        let compat = &Version::parse("1.1.0").unwrap();
+        let mut manifest_base = Vec::new();
+        let mut manifest_1_1_0_deps: DepGraph<(&std::path::PathBuf, &ModManifest)> = DepGraph::new();
+        let mut manifest_1_1_0 = Vec::new();
+        'leaf: for (p, manifest) in &parsed {
+            if manifest.manifest_version.ge(compat) {
+                mod_log(&format!("[SBMAPI-Verbose] Examining dependencies for mod {}", manifest.name));
+
+                // Mod had no dependencies but add to loader list anyway
+                if manifest.depends.is_empty() {
+                    manifest_1_1_0_deps.register_node((p, manifest));
+                    manifest_1_1_0.push((p, manifest));
+                    continue 'leaf;
+                }
+
+                for d in &manifest.depends {
+                    // Get ModManifest of dependency name
+                    if let Some((realized_path, realized_dep)) = parsed.iter()
+                        .find_map(|(dep_path, e)| {
+                        if e.name == d.name {
+                            Some((dep_path, e))
+                        } else {
+                            None
+                        }
+                    }) 
+                    {
+                        // If dep exists but is an older manifest ver, need to update spec
+                        if realized_dep.manifest_version.lt(compat) {
+                            mod_log(&format!("[SBMAPI] Library mod {:?} was specified with an outdated manifest version. Ask the developer to update it.", realized_dep.name));
+                        }
+                        
+                        if d.constraint.matches(&realized_dep.version) {
+                            mod_log(&format!("[SBMAPI-Verbose] Registering dependency {} v{} of at least {}", realized_dep.name, realized_dep.version, manifest.name));
+                            manifest_1_1_0_deps.register_dependency((p, manifest), (realized_path, realized_dep));
+                        } else {
+                            mod_log(&format!("[Warning] Skipping Mod {}. It has dependency {}{}, which the found version {} does not satisfy.", manifest.name, d.name, d.constraint, realized_dep.version));
+                            continue 'leaf;
+                        }
+                    } else {
+                        // Dependency did not exist. Assume hard dependency, 
+                        // i.e. mod will not run without it.
+                        mod_log(&format!("[Warning] Skipping Mod {}. It has dependency {}{}, which was not found.", manifest.name, d.name, d.constraint));
+                        continue 'leaf;
+                    }
+                }
+
+                // Nothing resulted in a skip so add mod to loader list
+                manifest_1_1_0.push((p, manifest));
+            } else if manifest.manifest_version.ge(&Version::parse("1.0.0").unwrap()) {
+                manifest_1_1_0_deps.register_node((p, manifest));
+                manifest_base.push((p, manifest));
+            } 
+        }
+
         // Lower priority loads first; ties break alphabetically by mod name so
         // order stays deterministic across runs regardless of folder names.
-        parsed.sort_by(|(_, a), (_, b)| {
+        manifest_base.sort_by(|(_, a), (_, b)| {
             a.priority
                 .cmp(&b.priority)
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
+        
+        // Load 1.0.0 mods after 1.1.0 mods
+        manifest_1_1_0.extend(manifest_base);
 
-        for (p, manifest) in parsed {
-            loaded_mods.push(manifest.clone());
+        'leaf: for (p, manifest) in manifest_1_1_0 {
+            mod_log(&format!("[SBMAPI-Verbose] Starting dependency chain for {}", manifest.name));
 
-            let lang_p = p.join("lang.json");
-            if lang_p.exists() {
-                if let Ok(lang_content) = fs::read_to_string(&lang_p) {
-                    if let Ok(dict) =
-                        serde_json::from_str::<HashMap<String, HashMap<String, String>>>(&lang_content)
-                    {
-                        let mut loc_queue = LOC_QUEUE.lock().unwrap();
-                        for (key, lang_map) in dict {
-                            for (lang, text) in lang_map {
-                                loc_queue.push(LocEntry {
-                                    key: key.clone(),
-                                    lang,
-                                    text,
-                                });
+            // Load all dependencies of mod, then the mod
+            let mut iterated_mods: Vec<(&std::path::PathBuf, &ModManifest)> = Vec::new();
+            let mut entry = false;
+            for guard in manifest_1_1_0_deps.dependencies_of(&(p, manifest)).unwrap() {
+                entry = true;
+                match guard {
+                    Ok((dep_path, dep)) => {
+                        
+                        iterated_mods.push((dep_path, dep));
+
+                        if load_mod(dep_path, dep, &lua).is_ok() {
+                            if dep.name != manifest.name {
+                                mod_log(&format!("[SBMAPI-Verbose] Dependency {} satisfied for at least {}", dep.name, manifest.name));
                             }
+
+                            loaded_mods.push(dep.to_owned().clone());
+                        } else {
+                            mod_log(&format!("[Error] Error loading dependency {} of mod {}. Skipping {}.", dep.name, manifest.name, manifest.name.clone()));
+                            continue 'leaf;
                         }
-                        mod_log(&format!("[i18n] Auto-loaded lang.json for {}", manifest.name));
-                    }
+                    },
+                    Err(e) => panic!("[Error] Dependency error detected: {:?}", e),
                 }
             }
+            // Mods loaded will not be loaded again
+            let _ = manifest_1_1_0_deps.mark_as_satisfied(&iterated_mods);
 
-            let script_p = p.join(&manifest.entry_point);
-
-            if !manifest.entry_point.ends_with(".lua") {
-                mod_log(&format!(
-                    "[Skipped] {} (Non-Lua entry point: {})",
-                    manifest.name, manifest.entry_point
-                ));
-                continue;
-            }
-
-            let code = fs::read_to_string(&script_p).unwrap_or_default();
-            let mod_dir_path = p.to_str().unwrap_or_default().replace('\\', "/") + "/";
-            let _ = lua.globals().set("MOD_DIR", mod_dir_path);
-
-            match lua.load(&code).set_name(&manifest.name).exec() {
-                Ok(_) => mod_log(&format!("[LuaJIT] Loaded mod: {}", manifest.name)),
-                Err(e) => mod_log(&format!("[Lua Error] in {}: {}", manifest.name, e)),
+            if !entry {
+                mod_log(&format!("[SBMAPI-Verbose] {}: Nothing to do.", manifest.name));
             }
         }
     }
 
     mod_log("[SBMAPI] LuaJIT Mod Loader Active.");
     1.0
+}
+
+fn load_mod(p: &std::path::Path, manifest: &ModManifest, lua: &MutexGuard<'static, Lua>) -> Result<(),()> {
+    let lang_p = p.join("lang.json");
+    if lang_p.exists() {
+        if let Ok(lang_content) = fs::read_to_string(&lang_p) {
+            if let Ok(dict) =
+                serde_json::from_str::<HashMap<String, HashMap<String, String>>>(&lang_content)
+            {
+                let mut loc_queue = LOC_QUEUE.lock().unwrap();
+                for (key, lang_map) in dict {
+                    for (lang, text) in lang_map {
+                        loc_queue.push(LocEntry {
+                            key: key.clone(),
+                            lang,
+                            text,
+                        });
+                    }
+                }
+                mod_log(&format!("[i18n] Auto-loaded lang.json for {}", manifest.name));
+            }
+        }
+    }
+
+    let script_p = p.join(&manifest.entry_point);
+
+    if !manifest.entry_point.ends_with(".lua") {
+        mod_log(&format!(
+            "[Skipped] {} (Non-Lua entry point: {})",
+            manifest.name, manifest.entry_point
+        ));
+        return Err(())
+    }
+
+    let code = fs::read_to_string(&script_p).unwrap_or_default();
+    let mod_dir_path = p.to_str().unwrap_or_default().replace('\\', "/") + "/";
+    let _ = lua.globals().set("MOD_DIR", mod_dir_path);
+
+    match lua.load(&code).set_name(&manifest.name).exec() {
+        Ok(_) => mod_log(&format!("[LuaJIT] Loaded mod: {}", manifest.name)),
+        Err(e) => mod_log(&format!("[Lua Error] in {}: {}", manifest.name, e)),
+    }
+
+    Ok(())
 }
 
 #[no_mangle]
